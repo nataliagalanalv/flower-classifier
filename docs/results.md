@@ -1,8 +1,8 @@
-# Resultados del Proyecto: Clasificador de Flores (Oxford 102 Flowers)
+# Project Results: Flower Classifier (Oxford 102 Flowers)
  
-Registro completo de todos los experimentos realizados, con sus métricas. Para la interpretación y conclusiones, ver [`ANALYSIS.md`](./ANALYSIS.md).
+Complete record of all the experiments run, with their metrics. For the interpretation and conclusions, see [`analysis_results.md`](./analysis_results.md).
  
-## Entorno
+## Environment
  
 - Python 3.14.7
 - PyTorch 2.14.0 (build `+cu126`, CUDA 12.6)
@@ -10,57 +10,57 @@ Registro completo de todos los experimentos realizados, con sus métricas. Para 
 - Dataset: [Oxford 102 Flowers](https://www.robots.ox.ac.uk/~vgg/data/flowers/102/) (`torchvision.datasets.Flowers102`)
 ## Dataset
  
-| Split | Nº de imágenes |
+| Split | Number of images |
 | --- | --- |
 | train | 1020 |
 | val | 1020 |
 | test | 6149 |
  
-102 clases, entre 40 y 258 imágenes por clase en total (dataset desbalanceado).
+102 classes, between 40 and 258 images per class in total (imbalanced dataset).
  
-## Experimento 1 — CNN desde cero (`SimpleCNN`)
+## Experiment 1: CNN from scratch (`SimpleCNN`)
  
-Arquitectura: 4 bloques convolucionales (32→64→128→256 filtros, kernel 3x3, BatchNorm, ReLU, MaxPool) + Dropout(0.5) + capa lineal final. Entrada 128x128. Optimizer Adam (`lr=0.001`).
+Architecture: 4 convolutional blocks (32→64→128→256 filters, 3x3 kernel, BatchNorm, ReLU, MaxPool) + Dropout(0.5) + final linear layer. Input 128x128. Adam optimizer (`lr=0.001`).
  
-| Configuración | Épocas | Val Acc máxima | Train Acc final | Gap Train-Val |
+| Configuration | Epochs | Max Val Acc | Final Train Acc | Train-Val gap |
 | --- | --- | --- | --- | --- |
-| Baseline (solo `RandomHorizontalFlip`, sin BatchNorm/weight_decay) | 20 | ~25.0% | 84.4% | ~61 pts |
-| + augmentation avanzado + weight_decay(1e-4) + BatchNorm | 20 | 33.1% | 62.2% | ~29 pts |
-| + augmentation avanzado + weight_decay(1e-4) + BatchNorm | 30 | 37.65% | 74.9%–75.0% | ~29-40 pts |
+| Baseline (only `RandomHorizontalFlip`, no BatchNorm/weight_decay) | 20 | ~25.0% | 84.4% | ~61 pts |
+| + advanced augmentation + weight_decay(1e-4) + BatchNorm | 20 | 33.1% | 62.2% | ~29 pts |
+| + advanced augmentation + weight_decay(1e-4) + BatchNorm | 30 | 37.65% | 74.9%–75.0% | ~29-40 pts |
  
-## Experimento 2 — ResNet18 Feature Extraction
+## Experiment 2: ResNet18 Feature Extraction
  
-ResNet18 preentrenada en ImageNet, backbone completo congelado, solo se entrena la capa `fc` (102 clases). Entrada 224x224. Optimizer Adam sobre `model.fc.parameters()`.
+ResNet18 pretrained on ImageNet, whole backbone frozen, only the `fc` layer (102 classes) is trained. Input 224x224. Adam optimizer over `model.fc.parameters()`.
  
-| Configuración | Épocas | Parámetros entrenables | Val Acc máxima | Train Acc final |
+| Configuration | Epochs | Trainable parameters | Max Val Acc | Final Train Acc |
 | --- | --- | --- | --- | --- |
-| `lr=0.001`, sin weight_decay | 20 | 52,326 (0.47%) | 79.22% | 98.24% |
+| `lr=0.001`, no weight_decay | 20 | 52,326 (0.47%) | 79.22% | 98.24% |
 | `lr=0.001`, weight_decay=1e-4 | 20 | 52,326 (0.47%) | 79.12% | 97.84% |
  
-## Experimento 3 — ResNet18 Fine-tuning (`layer4` + `fc`)
+## Experiment 3: ResNet18 Fine-tuning (`layer4` + `fc`)
  
-Se descongela adicionalmente el bloque `layer4`. Optimizer Adam con dos grupos de learning rate: `layer4` a `1e-4`, `fc` a `1e-3`.
+The `layer4` block is additionally unfrozen. Adam optimizer with two learning-rate groups: `layer4` at `1e-4`, `fc` at `1e-3`.
  
-| Configuración | Épocas | Parámetros entrenables | Val Acc máxima | Train Acc final |
+| Configuration | Epochs | Trainable parameters | Max Val Acc | Final Train Acc |
 | --- | --- | --- | --- | --- |
-| Sin weight_decay | 20 | 8,446,054 (~75%) | **90.78%** | 100% (desde época 8) |
-| weight_decay=1e-4 | 20 | 8,446,054 (~75%) | 90.00% | 100% (desde época 10) |
+| No weight_decay | 20 | 8,446,054 (~75%) | **90.78%** | 100% (from epoch 8) |
+| weight_decay=1e-4 | 20 | 8,446,054 (~75%) | 90.00% | 100% (from epoch 10) |
  
-**Modelo final seleccionado:** fine-tuning sin weight_decay (`best_resnet18_finetune.pth`), por ser la configuración con mayor Val Acc de todo el proyecto.
+**Final model selected:** fine-tuning without weight_decay (`best_resnet18_finetune.pth`), as it is the configuration with the highest Val Acc of the whole project.
  
-## Evaluación final sobre el split de `test`
+## Final evaluation on the `test` split
  
-Realizada una única vez, con el modelo `best_resnet18_finetune.pth`, sin ajustes posteriores.
+Run only once, with the `best_resnet18_finetune.pth` model, with no later adjustments.
  
-| Métrica | Valor |
+| Metric | Value |
 | --- | --- |
 | Test Loss | 0.5144 |
 | **Test Accuracy** | **87.87%** |
-| Accuracy media por clase (no ponderada, 102 clases) | 89.51% |
+| Mean per-class accuracy (unweighted, 102 classes) | 89.51% |
  
-## Top 10 confusiones más frecuentes (test set)
+## Top 10 most frequent confusions (test set)
  
-| Clase real | Clase predicha | Nº de veces |
+| True class | Predicted class | Times |
 | --- | --- | --- |
 | petunia (50) | hibiscus (82) | 25 |
 | petunia (50) | garden phlox (31) | 19 |
@@ -73,11 +73,11 @@ Realizada una única vez, con el modelo `best_resnet18_finetune.pth`, sin ajuste
 | lotus lotus (77)* | water lily (72) | 7 |
 | cyclamen (87) | lotus lotus (77)* | 7 |
  
-*\*Nombre tal cual aparece en el archivo de mapeo `cat_to_name.json` (fuente no oficial de la comunidad); posible inconsistencia en ese archivo, ver nota de fiabilidad en `ANALYSIS.md`.*
+*\*Name exactly as it appears in the `cat_to_name.json` mapping file (an unofficial community source); possible inconsistency in that file, see the reliability note in `analysis_results.md`.*
  
-## Las 15 clases más difíciles (menor accuracy en test)
+## The 15 hardest classes (lowest accuracy on test)
  
-| Clase | Accuracy | Imágenes en test |
+| Class | Accuracy | Images in test |
 | --- | --- | --- |
 | sweet pea (3) | 44.44% | 36 |
 | petunia (50) | 55.88% | 238 |
@@ -95,14 +95,14 @@ Realizada una única vez, con el modelo `best_resnet18_finetune.pth`, sin ajuste
 | clematis (81) | 73.91% | 92 |
 | mexican petunia (97) | 79.03% | 62 |
  
-## Resumen comparativo final
+## Final comparative summary
  
-| Enfoque | Métrica reportada | Valor |
+| Approach | Reported metric | Value |
 | --- | --- | --- |
-| CNN desde cero (mejor config., 30 épocas) | Val Acc | 37.65% |
+| CNN from scratch (best config., 30 epochs) | Val Acc | 37.65% |
 | ResNet18 Feature Extraction | Val Acc | 79.22% |
 | ResNet18 Fine-tuning | Val Acc | 90.78% |
-| **ResNet18 Fine-tuning** | **Test Acc (definitivo)** | **87.87%** |
+| **ResNet18 Fine-tuning** | **Test Acc (final)** | **87.87%** |
  
-Artefactos generados: `outputs/confusion_matrix.png` (matriz de confusión completa, 102x102), checkpoints `.pth` de todos los experimentos.
+Generated artifacts: `outputs/confusion_matrix.png` (full 102x102 confusion matrix), `.pth` checkpoints of all the experiments.
  
