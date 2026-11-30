@@ -10,7 +10,7 @@ The current figures (findings, passed checks, scan dates) are in the [README](..
 | --- | --- | --- | --- |
 | Image vulnerability scan | Known vulnerabilities (HIGH and CRITICAL) in the OS and Python packages of the built image | `security.yml`, job `trivy-image` | Trivy v0.76.1; the job fails with exit code 1 if there are findings (`--ignore-unfixed`, see [Accepted risks](#accepted-risks)) |
 | Configuration scan | The `Dockerfile` and the workflow files against Checkov's built-in rules | `security.yml`, job `checkov` | Checkov 3.4.0, image pinned by digest; the job fails if a rule fails |
-| Container hardening | Unprivileged user, no `pip` or `setuptools` in the final image, model kept out of the image, `HEALTHCHECK`, small build context, a targeted upgrade of a base-image package that has a fix | `Dockerfile`, `.dockerignore` | The unprivileged user and the `HEALTHCHECK` are checked by Checkov; the rest is a design decision and shows up in the Trivy results |
+| Container hardening | Unprivileged user, no `pip` or `setuptools` in the final image, model kept out of the image, `HEALTHCHECK`, small build context, targeted upgrade of a base-image package that has a fix | `Dockerfile`, `.dockerignore` | The unprivileged user and the `HEALTHCHECK` are checked by Checkov; the rest is a design decision and shows up in the Trivy results |
 | Workflow hardening | Token limited to `contents: read`; actions pinned by commit hash | `tests.yml`, `security.yml` | Permissions are checked by Checkov (`CKV2_GHA_1`); pinning by hash is done by hand |
 | Model integrity | The model file is checked against a SHA-256 hash before it is loaded, and loaded with `weights_only=True` | `app/model_store.py`, `app/main.py` | The application itself (unit tests in `tests/test_model_store.py`); the server refuses to start on a mismatch |
 | AWS access control (manual proof of concept) | Private bucket, least-privilege IAM roles, one allowed IP address | The AWS account, see [AWS](#aws-manual-proof-of-concept) | AWS IAM and security groups; checked by hand in the console. Not covered by any scanner yet |
@@ -70,13 +70,13 @@ Local access to AWS uses an IAM user signed in with `aws login`. Always check th
 
 An accepted risk is a decision, not a fix: it stays on this list until the findings disappear or are assessed one by one.
 
-**What an accepted risk does not cover.** A finding that has a fixed version available is not covered by the first row. This happened once: Trivy failed in CI on a HIGH finding in `zlib1g` for which Debian had already published a fixed package. The base image tag had not yet picked it up. The fix was a targeted `apt-get install --only-upgrade zlib1g` step in the `Dockerfile`, which changes one package and is easy to review. A blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The extra line becomes redundant once the base image ships the fixed package; it should be reviewed when the base image tag moves.
+**What an accepted risk does not cover.** A finding that has a fixed version available is not covered by the first row. This has happened twice: Trivy failed in CI on a HIGH finding in `zlib1g`, and later (2026-11-30) on another one in `libzstd1`, in both cases for packages for which Debian had already published a fixed version that the base image tag had not yet picked up. The fix was a targeted `apt-get install --only-upgrade zlib1g libzstd1` step in the `Dockerfile`, which changes only the named packages and is easy to review. A blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The extra packages in that line become redundant once the base image ships the fixed versions; the list should be reviewed, and shortened, when the base image tag moves.
 
 ## Known gaps
 
 Not done yet, in no particular order:
 
-- **No scheduled scan.** Scans run on push and on pull request. The vulnerability database is updated daily, so a new CVE affecting an unchanged image is not detected until the next change. The `zlib1g` case above was found this way.
+- **No scheduled scan.** Scans run on push and on pull request. The vulnerability database is updated daily, so a new CVE affecting an unchanged image is not detected until the next change. The zlib1g and libzstd1 cases above were found this way.
 - **`main` is not protected.** Pull requests are a habit, not a rule: it is possible to push directly to `main` (and it has happened with documentation commits).
 - **Dependencies are declared with `>=`.** Two builds on different days may install different versions. Pinning the versions or using a lock file is missing.
 - **The base image is referenced by tag** (`python:3.14-slim`), not by digest. The tag keeps receiving rebuilds with security patches, which is useful, but builds are not reproducible.
