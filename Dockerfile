@@ -21,8 +21,12 @@ RUN pip install ".[api]"
 RUN pip uninstall -y setuptools pip
 
 # Patch OS packages that have a fix newer than the base image (Trivy gate)
+# Targeted OS patches for HIGH findings that already have a fixed Debian
+# package but are not yet in the python:3.14-slim base image tag
+# (zlib1g, libzstd1). Remove a package from this list once the base image
+# ships the fixed version; do not replace it with a blanket "apt-get upgrade".
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade zlib1g \
+    && apt-get install -y --no-install-recommends --only-upgrade zlib1g libzstd1 \
     && rm -rf /var/lib/apt/lists/*
     
 # Do not run as root inside the container
