@@ -4,3 +4,9 @@ __pycache__/
 *.pyc
 *.egg-info/
 *.pth
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
