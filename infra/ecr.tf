@@ -9,4 +9,7 @@ resource "aws_ecr_repository" "app" {
   encryption_configuration {
     encryption_type = "AES256"
   }
+
+  #checkov:skip=CKV_AWS_136:AES-256 encryption is enough for now; a customer-managed KMS key adds cost and key-policy maintenance.
+
 }
