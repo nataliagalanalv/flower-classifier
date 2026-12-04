@@ -37,8 +37,9 @@ flower-classifier/
 ├── .github/
 │   └── workflows/
 │       ├── tests.yml              # CI: runs pytest on every push to main and on pull requests
-│       └── security.yml           # CI: Trivy image scan and Checkov configuration scan (both blocking)
-├── .dockerignore                  # keeps the Docker build context small (excludes data/, outputs/, venv, tests, docs)
+│       ├── security.yml           # CI: Trivy image scan and Checkov scans (Dockerfile, workflows, Terraform), all blocking
+│       └── terraform.yml          # CI: terraform fmt -check, init -backend=false and validate on infra/
+├── .dockerignore                  # keeps the Docker build context small (excludes data/, outputs/, venv, tests, docs, infra/ and any Terraform state)
 ├── Dockerfile                     # image of the web app: python:3.14-slim, CPU-only PyTorch, non-root user, HEALTHCHECK
 ├── pyproject.toml                 # package metadata and dependencies (src-layout, setuptools)
 ├── src/
@@ -66,6 +67,13 @@ flower-classifier/
 │   │   └── style.css
 │   └── templates/
 │       └── index.html              # the web page
+├── infra/                          # Terraform: model bucket, ECR repository, task and execution IAM roles
+│   ├── versions.tf                 # Terraform and AWS provider version constraints
+│   ├── providers.tf                # provider region and default tags
+│   ├── s3.tf                       # model bucket: private, encrypted, versioned, lifecycle rules
+│   ├── ecr.tf                      # image repository: immutable tags, scan on push
+│   ├── iam.tf                      # task role (reads one S3 object) and execution role
+│   └── .terraform.lock.hcl         # pinned provider version (state and plan files are gitignored)
 ├── docs/
 │   ├── images/                     # screenshots used as evidence in the docs
 │   ├── analysis_results.md
@@ -218,8 +226,8 @@ Design decisions:
 - **Model outside the image:** it is provided at runtime, from a mounted folder or from S3, so a new model does not require rebuilding the image.
 - **Non-root user:** the app does not run as root inside the container.
 - **Health check:** a `HEALTHCHECK` calls `/health` with Python (the slim image has no `curl`). `--start-period=30s` leaves time to load PyTorch and the model; `docker ps` shows `(healthy)` once the app answers.
-- **`.dockerignore`:** keeps the build context at about 66 KB instead of 660+ MB (dataset, checkpoints, virtual environment, tests and docs are excluded).
-- **Targeted OS patch:** a single `apt-get install --only-upgrade zlib1g` step upgrades one base-image package that had a fix available when the base image tag had not picked it up yet (see [Vulnerability scanning](#vulnerability-scanning)).
+- **`.dockerignore`:** keeps the build context at about 66 KB instead of 660+ MB (dataset, checkpoints, virtual environment, tests and docs are excluded). It also excludes `infra/` and any Terraform state: before that rule existed, the state file and the AWS provider binary (about 829 MB of context) ended up in a local image, see [`docs/security.md`](./docs/security.md#build-context-leak).
+- **Targeted OS patch:** a single `apt-get install --only-upgrade` step upgrades only the base-image packages that already have a fix when the base image tag has not picked it up yet (`zlib1g`, `libzstd1` and OpenSSL; see [Vulnerability scanning](#vulnerability-scanning)).
 
 ### Vulnerability scanning
 
@@ -231,19 +239,21 @@ docker save flower-classifier:latest -o $env:TEMP\scan\flower-classifier.tar
 docker run --rm -v "$env:TEMP\scan:/scan:ro" -v trivy-cache:/root/.cache/ ghcr.io/aquasecurity/trivy:0.76.1 image --input /scan/flower-classifier.tar --scanners vuln --severity HIGH,CRITICAL --timeout 30m
 ```
 
-Results (HIGH and CRITICAL only; date of the last scan: 2026-11-30):
+Results (HIGH and CRITICAL only; date of the last scan: 2026-12-04):
 
-| | Initial | After Pillow 13 | After removing `pip` and `setuptools` | After upgrading `zlib1g` |
-| --- | --- | --- | --- | --- |
-| Python packages | 37 (5 critical) | 9 (0 critical) | 0 | 0 |
-| Pillow | 28 | 0 | 0 | 0 |
-| Debian base image | 44 (no fix available) | 44 (no fix available) | 44 (no fix available) | 53 (no fix available) |
+| | Initial | After Pillow 13 | After removing `pip` and `setuptools` | After upgrading `zlib1g` and `libzstd1` | After upgrading OpenSSL |
+| --- | --- | --- | --- | --- | --- |
+| Python packages | 37 (5 critical) | 9 (0 critical) | 0 | 0 | 0 |
+| Pillow | 28 | 0 | 0 | 0 | 0 |
+| Debian base image | 44 (no fix available) | 44 (no fix available) | 44 (no fix available) | 53 (no fix available) | 47 (no fix available) |
 
-Four changes removed the fixable findings. Upgrading Pillow to 13.0.0 fixed 28 of them (Pillow decodes the images users upload). The remaining 9 were in packaging tools that the running app does not need, so the `Dockerfile` uninstalls `pip` and `setuptools` after installing the project. The trade-off is that nothing can be installed inside a running container, which is the normal practice for immutable images. The image must also be built without a stale cache (`--no-cache`), as CI does by building from scratch. The third and fourth changes were `zlib1g` and `libzstd1`, described below.
+Five changes removed the fixable findings. Upgrading Pillow to 13.0.0 fixed 28 of them (Pillow decodes the images users upload). The remaining 9 were in packaging tools that the running app does not need, so the `Dockerfile` uninstalls `pip` and `setuptools` after installing the project. The trade-off is that nothing can be installed inside a running container, which is the normal practice for immutable images. The image must also be built without a stale cache (`--no-cache`), as CI does by building from scratch. The last three changes were `zlib1g`, `libzstd1` and OpenSSL, described below.
 
-The Debian findings are in the base image and none of them has a fixed version listed. The 53 findings correspond to 13 distinct vulnerabilities (CVE IDs) that Trivy repeats across the binary packages built from the same source package; for example, the four `util-linux` CVEs appear in nine packages. The count went from 44 to 47 and then to 53 between the scans in the table; the scans were done at different times, and the vulnerability database and the base image change over time. The last increase (47 to 53) comes from two OpenSSL vulnerabilities, each reported in three packages. The image has the same number of packages as in the previous scan, so the extra findings most likely come from new database entries. The new findings were not analysed one by one. Whether any of them is reachable from this application has not been assessed. A scan reports known vulnerabilities in packages; it does not by itself prove security or regulatory compliance.
+The Debian findings are in the base image (Debian 13.8, 87 packages) and none of them has a fixed version listed. The 47 findings correspond to 11 distinct vulnerabilities (CVE IDs) that Trivy repeats across the binary packages built from the same source package: four `util-linux` CVEs in nine packages (36 findings), one `ncurses` CVE in four packages, three `sqlite` CVEs, one `acl` CVE, one `systemd` CVE in two packages and one `perl` CVE, the only one whose status is `fix_deferred` and not `affected`. The count went from 44 to 47, then to 53 and back to 47 between the scans in the table; the scans were done at different times, and the vulnerability database and the base image change over time. The increase from 47 to 53 came from two OpenSSL vulnerabilities, each reported in three packages, which disappeared once their fixed packages were installed. The findings were not analysed one by one. Whether any of them is reachable from this application has not been assessed. A scan reports known vulnerabilities in packages; it does not by itself prove security or regulatory compliance.
 
-**A fixable finding is not an accepted risk.** After the table above was first built, CI started failing on a HIGH finding in `zlib1g` for which Debian had already published a fixed package, but the base image tag had not picked it up. It happened a second time on 2026-11-30 with `libzstd1`. Because they had a fix, these findings were not covered by the accepted risk for the findings without one: the `Dockerfile` now upgrades only those two packages with `apt-get install --only-upgrade zlib1g libzstd1`. A targeted upgrade changes a few named packages and is easy to review; a blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The line becomes redundant when the base image ships the fixed packages and should be reviewed then. Both cases also show a known gap: with no scheduled scan, a new CVE is only found on the next change (see [`docs/security.md`](./docs/security.md)).
+**A fixable finding is not an accepted risk.** After the table above was first built, CI started failing on HIGH findings for which Debian had already published a fixed package that the base image tag had not picked up yet. It happened three times: `zlib1g`, then (2026-11-30) `libzstd1`, then (2026-12-04) OpenSSL (`libssl3t64`, `openssl`, `openssl-provider-legacy`). The two OpenSSL vulnerabilities had been counted among the findings with no fix, and later got one. Because they had a fix, these findings were not covered by the accepted risk for the findings without one: the `Dockerfile` upgrades only those packages with `apt-get install --only-upgrade`. A targeted upgrade changes a few named packages and is easy to review; a blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The line becomes redundant when the base image ships the fixed packages and should be reviewed then. The three cases also show a known gap: with no scheduled scan, a new fix or CVE is only noticed on the next change (see [`docs/security.md`](./docs/security.md)).
+
+The same scan helped to find a different problem: a Trivy row for the Terraform provider binary showed that the Terraform state and the provider had been copied into a local image. It was fixed in `.dockerignore` (see [`docs/security.md`](./docs/security.md#build-context-leak)).
 
 The scan is blocking in CI (`security.yml`, job `trivy-image`): it builds the image from scratch, scans it with `--severity HIGH,CRITICAL --ignore-unfixed` and fails with exit code 1 if it finds anything. `--ignore-unfixed` hides findings that have no patched version yet, since nothing can be done about them in this repository. That is why the Debian findings above do not block the pipeline: they are an accepted risk, to be reviewed when the base image changes. The local command above does not use `--ignore-unfixed`, so it shows everything. The Trivy version is fixed (v0.76.1) and the GitHub Actions are pinned by commit SHA.
 
@@ -255,11 +265,12 @@ To verify the gate, [PR #9](https://github.com/nataliagalanalv/flower-classifier
 
 ### Configuration scanning
 
-[Checkov](https://www.checkov.io/) 3.4.0 checks the `Dockerfile` and the GitHub Actions workflows against its built-in rules (for example: a `HEALTHCHECK` exists, the container does not run as root, the base image is not `latest`, the workflow token has restricted permissions). Trivy looks at what is inside the image; Checkov looks at how the image and the pipeline are configured. It runs from its official container image, pinned by digest, in two separate steps (one per target):
+[Checkov](https://www.checkov.io/) 3.4.0 checks the `Dockerfile`, the GitHub Actions workflows and the Terraform code in `infra/` against its built-in rules (for example: a `HEALTHCHECK` exists, the container does not run as root, the base image is not `latest`, the workflow token has restricted permissions). Trivy looks at what is inside the image; Checkov looks at how the image and the pipeline are configured. It runs from its official container image, pinned by digest, in three separate steps (one per target):
 
 ```powershell
 docker run --rm --volume "${PWD}:/src:ro" --workdir /src bridgecrew/checkov@sha256:ece5efac4443084ca273072909985dce988a81e8cc94faa305aeda0df27c68f9 --file /src/Dockerfile
 docker run --rm --volume "${PWD}:/src:ro" --workdir /src bridgecrew/checkov@sha256:ece5efac4443084ca273072909985dce988a81e8cc94faa305aeda0df27c68f9 --directory /src/.github/workflows
+docker run --rm --volume "${PWD}:/src:ro" --workdir /src bridgecrew/checkov@sha256:ece5efac4443084ca273072909985dce988a81e8cc94faa305aeda0df27c68f9 --framework terraform --directory /src/infra
 ```
 
 The first run reported two findings, both fixed:
@@ -269,7 +280,7 @@ The first run reported two findings, both fixed:
 | `CKV_DOCKER_2` (no `HEALTHCHECK`) | `Dockerfile` | Added a `HEALTHCHECK` on `/health`. |
 | `CKV2_GHA_1` (no top-level permissions) | `tests.yml` | Added `permissions: contents: read`. |
 
-Current result: `Dockerfile` 99 passed, 0 failed; workflows 68 passed, 0 failed; no checks skipped. The job is blocking in CI.
+Current result: `Dockerfile` 99 passed, 0 failed; workflows 68 passed, 0 failed; Terraform 52 passed, 0 failed, 5 skipped. The first run on `infra/` reported six failed checks; each was either fixed in the code or skipped. The five skips are inline `#checkov:skip` comments with a reason each, listed in [`docs/security.md`](./docs/security.md#infrastructure-as-code-terraform). The job is blocking in CI. The two checks added with Terraform (formatting and the Checkov step on `infra/`) have not been tested with a deliberately failing pull request yet.
 
 The gate was verified with a negative test: [PR #13](https://github.com/nataliagalanalv/flower-classifier/pull/13) (closed, never merged) removed the `HEALTHCHECK` and the `checkov` job failed with `CKV_DOCKER_2`, while `tests` and `trivy-image` passed.
 
@@ -285,7 +296,7 @@ Accepted risks, known gaps and next steps are documented in [`docs/security.md`]
 
 ## AWS deployment (manual proof of concept)
 
-The container was run once on **Amazon ECS with Fargate**, built by hand in the AWS console in region `eu-south-2` (Spain), as a rehearsal before writing it as Terraform. The image came from a private ECR repository and the model from a private S3 bucket through an IAM task role, with no access keys anywhere. The model file was verified against its SHA-256 hash before loading. The API answered `/health` and `/predict` from a single allowed IP address, and the compute, network and logging resources were destroyed the same evening (the ECR repository, the S3 bucket and the IAM roles were kept).
+The container was run once on **Amazon ECS with Fargate**, built by hand in the AWS console in region `eu-south-2` (Spain), as a rehearsal before writing it as Terraform. The image came from a private ECR repository and the model from a private S3 bucket through an IAM task role, with no access keys anywhere. The model file was verified against its SHA-256 hash before loading. The API answered `/health` and `/predict` from a single allowed IP address, and the compute, network and logging resources were destroyed the same evening (the ECR repository, the S3 bucket and the IAM roles were kept at first, and later replaced by the Terraform version described in the next section).
 
 | | |
 | --- | --- |
@@ -297,7 +308,34 @@ The container was run once on **Amazon ECS with Fargate**, built by hand in the 
 | Logs | CloudWatch Logs, 1 week retention |
 | Cost | About 0.04 US$ estimated for the whole account up to 2026-11-17, covered by credits |
 
-It is a rehearsal, not a production setup: HTTP only, no load balancer, no authentication. Four things went differently from expected (a wrong security group preselected by the console, a log group created by default settings, a Docker login problem on Windows, and local versus ECS credentials), and they are documented with their fixes. The full write-up, with the IAM policies, the evidence and the limitations, is in [`docs/aws-manual-deployment.md`](./docs/aws-manual-deployment.md). Next: Terraform, then CI/CD with GitHub Actions and OIDC, then monitoring.
+It is a rehearsal, not a production setup: HTTP only, no load balancer, no authentication. Four things went differently from expected (a wrong security group preselected by the console, a log group created by default settings, a Docker login problem on Windows, and local versus ECS credentials), and they are documented with their fixes. The full write-up, with the IAM policies, the evidence and the limitations, is in [`docs/aws_manual_deployment.md`](./docs/aws_manual_deployment.md). The base layer is now Terraform (next section); the network and the ECS service are next, then CI/CD with GitHub Actions and OIDC, then monitoring.
+
+## Infrastructure as code (Terraform)
+
+The base layer of the AWS test is written in Terraform in [`infra/`](./infra): the private S3 bucket for the model, the ECR repository, the IAM task role (it can read **one** S3 object) and the execution role. The manual versions of these resources were deleted after checking that the SHA-256 of the model in the bucket matched the local file, and recreated from this code.
+
+| | |
+| --- | --- |
+| Tooling | Terraform >= 1.17 (tested with 1.17.3), AWS provider `~> 6.0`; the lock file pins the exact provider version and is committed |
+| Bucket | All public access blocked, SSE-S3, versioning, lifecycle rules (old versions expire after 90 days, incomplete uploads after 7) |
+| ECR | Immutable tags, scan on push, AES256 encryption |
+| IAM | Task role limited to `s3:GetObject` on one object ARN; trust policies limited with `aws:SourceAccount` and `aws:SourceArn` |
+| State | A local file, never committed (gitignored, and excluded from the Docker build context) |
+| Checks | `terraform fmt -check`, `init -backend=false` and `validate` in CI (`terraform.yml`); Checkov on `infra/` in `security.yml`. A second `plan` after `apply` shows "No changes" |
+
+To run it (from `infra/`, signed in with `aws login` as an IAM user, not as root):
+
+```powershell
+terraform init
+terraform fmt -check -recursive
+terraform validate
+terraform plan -out=tfplan
+terraform apply tfplan
+```
+
+Read the plan before applying it. The plan output contains the AWS account ID, so do not paste it in public places.
+
+Not done yet: remote state (it is a local file, with no locking), a VPC of its own, the log group and the ECS service, and `plan` in CI (the pipeline has no AWS credentials until OIDC is set up). The accepted skips and the open points are in [`docs/security.md`](./docs/security.md#infrastructure-as-code-terraform).
 
 ## Approach summary
 
@@ -319,7 +357,7 @@ Run the suite from the project root:
 pytest -v
 ```
 
-The same suite runs automatically on GitHub Actions for every push to `main` and every pull request, in a clean environment with CPU-only PyTorch. The `security` workflow (Trivy and Checkov, see [Docker](#docker)) runs on the same events.
+The same suite runs automatically on GitHub Actions for every push to `main` and every pull request, in a clean environment with CPU-only PyTorch. The `security` workflow (Trivy and Checkov, see [Docker](#docker)) and the `terraform` workflow (formatting and validation of `infra/`) run on the same events.
 
 ## Notes on data sources
 

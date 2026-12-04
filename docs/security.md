@@ -9,19 +9,20 @@ The current figures (findings, passed checks, scan dates) are in the [README](..
 | Control | What it checks | Where it runs | What enforces it |
 | --- | --- | --- | --- |
 | Image vulnerability scan | Known vulnerabilities (HIGH and CRITICAL) in the OS and Python packages of the built image | `security.yml`, job `trivy-image` | Trivy v0.76.1; the job fails with exit code 1 if there are findings (`--ignore-unfixed`, see [Accepted risks](#accepted-risks)) |
-| Configuration scan | The `Dockerfile` and the workflow files against Checkov's built-in rules | `security.yml`, job `checkov` | Checkov 3.4.0, image pinned by digest; the job fails if a rule fails |
-| Container hardening | Unprivileged user, no `pip` or `setuptools` in the final image, model kept out of the image, `HEALTHCHECK`, small build context, targeted upgrade of a base-image package that has a fix | `Dockerfile`, `.dockerignore` | The unprivileged user and the `HEALTHCHECK` are checked by Checkov; the rest is a design decision and shows up in the Trivy results |
+| Configuration scan | The `Dockerfile`, the workflow files and the Terraform code in `infra/` against Checkov's built-in rules | `security.yml`, job `checkov` (one step per target) | Checkov 3.4.0, image pinned by digest; the job fails if a rule fails. Inline skips are listed under [Infrastructure as code](#infrastructure-as-code-terraform) |
+| Container hardening | Unprivileged user, no `pip` or `setuptools` in the final image, model kept out of the image, `HEALTHCHECK`, `.dockerignore` to keep the build context small (see [Build context leak](#build-context-leak)), targeted upgrade of the base-image packages that have a fix | `Dockerfile`, `.dockerignore` | The unprivileged user and the `HEALTHCHECK` are checked by Checkov; the rest is a design decision and shows up in the Trivy results |
 | Workflow hardening | Token limited to `contents: read`; actions pinned by commit hash | `tests.yml`, `security.yml` | Permissions are checked by Checkov (`CKV2_GHA_1`); pinning by hash is done by hand |
 | Model integrity | The model file is checked against a SHA-256 hash before it is loaded, and loaded with `weights_only=True` | `app/model_store.py`, `app/main.py` | The application itself (unit tests in `tests/test_model_store.py`); the server refuses to start on a mismatch |
-| AWS access control (manual proof of concept) | Private bucket, least-privilege IAM roles, one allowed IP address | The AWS account, see [AWS](#aws-manual-proof-of-concept) | AWS IAM and security groups; checked by hand in the console. Not covered by any scanner yet |
+| AWS base layer as code | Private encrypted versioned S3 bucket, ECR repository and the task and execution IAM roles, written in Terraform; formatting and validity checked | `infra/`; `terraform.yml` (`fmt -check`, `init -backend=false`, `validate`) and the Checkov step on `infra/` | Terraform tooling and Checkov. Applied once from a local machine and checked with a second `plan` ("No changes") and by reading the resources back, see [Infrastructure as code](#infrastructure-as-code-terraform) |
+| AWS access control (manual proof of concept) | Private bucket, least-privilege IAM roles, one allowed IP address | The AWS account, see [AWS](#aws-manual-proof-of-concept) | AWS IAM and security groups; checked by hand in the console. The network part is not covered by any scanner yet |
 
-The two security jobs run on every pull request and on every push to `main`. The AWS controls are not part of the pipeline: they were built by hand and will be checked by Checkov once they exist as Terraform.
+The two security jobs and the Terraform check (`terraform.yml`) run on every pull request and on every push to `main`. The S3, ECR and IAM resources are now Terraform and are scanned by Checkov; the network and the ECS service of the manual test are not written as code yet, so no scanner sees them.
 
 ## Design principles
 
 - **Make the build fail instead of only reporting.** A scanner that just prints a table ends up ignored.
 - **Show that the gate can fail.** A green check says nothing until the same check has been seen red (see [Negative tests of the gates](#negative-tests-of-the-gates)).
-- **Pin what runs in the pipeline.** Actions are pinned by commit hash, Trivy by version and Checkov by image digest. A tag can be moved to point to different code; a commit hash or a digest cannot. This is not theoretical: the versions and tags of Trivy's own actions were affected by a supply-chain incident in March 2026 [link to the advisory: to be added once verified]. Pinning limits what can change under the pipeline without a review, but it does not make a pinned version safe by itself.
+- **Pin what runs in the pipeline.** Actions are pinned by commit hash, Trivy by version, Checkov and Terraform by image digest and the AWS provider by the committed lock file. A tag can be moved to point to different code; a commit hash or a digest cannot. This is not theoretical: the versions and tags of Trivy's own actions were affected by a supply-chain incident in March 2026 [link to the advisory: to be added once verified]. Pinning limits what can change under the pipeline without a review, but it does not make a pinned version safe by itself.
 - **Least privilege.** The workflow token is read-only. On AWS, the application's role can read one file.
 - **Read what was scanned, not just the colour of the check.** The log is part of the review.
 - **Fix what has a fix; accept only what has none.** A finding with an available patch is not covered by an accepted risk (see [Accepted risks](#accepted-risks)).
@@ -40,9 +41,38 @@ The screenshots are in `docs/images/`. Two of these tests did not work the first
 
 The model-integrity control has its own negative tests in `tests/test_model_store.py`: a wrong hash raises an error and removes the downloaded file, and the server refuses to start in that case.
 
+**Not yet done:** the two checks added with Terraform (`terraform fmt -check` and the Checkov step on `infra/`) have not been seen failing on purpose. There is some indirect evidence for Checkov: its first run on `infra/` reported six failed checks, and each was either fixed in the code or skipped with a written reason. A deliberate failing pull request for each of them is still pending.
+
+## Infrastructure as code (Terraform)
+
+The base layer of the AWS test is written in Terraform in `infra/`: the model bucket, the ECR repository, the task role (it can read one S3 object) and the execution role. It was applied once from a local machine. The state is a local file that is never committed (see `.gitignore` and `.dockerignore`, and [Build context leak](#build-context-leak) for why the second one matters).
+
+| Control | What it does | How it was checked |
+| --- | --- | --- |
+| Pinned versions | Terraform `>= 1.17` (tested with 1.17.3), AWS provider `~> 6.0`; the lock file pins the exact provider version (6.74.0) and is committed | `terraform init` reads the lock file; CI runs `init` and `validate` |
+| Private model bucket | All public access blocked, SSE-S3 (AES256), versioning on, `force_destroy` off, lifecycle rules (noncurrent versions expire after 90 days, incomplete multipart uploads are aborted after 7) | Checkov, `plan`, settings read back after `apply` |
+| ECR repository | Immutable tags, scan on push, AES256 encryption | Checkov, `plan` |
+| Least-privilege roles | The task role policy allows `s3:GetObject` on one object ARN, built by reference to the bucket resource. Trust policies are limited with `aws:SourceAccount` and `aws:SourceArn` | Policy documents in `plan`; the SHA-256 of the model in the bucket was compared with the local file after re-uploading it |
+| Default tags | `Project` and `ManagedBy` on every resource | `plan` |
+| Idempotence | A second `plan` after `apply` shows "No changes" | Command output |
+
+Checkov result on `infra/`: 52 passed, 0 failed, 5 skipped. The first run reported six failed checks; each was either fixed in the code or skipped with a reason. The skips are inline `#checkov:skip` comments next to each resource, so the reason travels with the code:
+
+| Check | What the rule asks for | Why it is skipped |
+| --- | --- | --- |
+| `CKV_AWS_145` | Bucket encrypted with a customer-managed KMS key | SSE-S3 is used; a customer-managed key adds cost and a key policy for one model file with no personal data |
+| `CKV_AWS_18` | Access logging on the bucket | It needs a second bucket for the logs; low value for one object read by one role |
+| `CKV_AWS_144` | Cross-region replication | One region on purpose; the model can be retrained and is published in a GitHub Release |
+| `CKV2_AWS_62` | Event notifications on the bucket | Nothing consumes the events |
+| `CKV_AWS_136` | ECR repository encrypted with a customer-managed KMS key | AES256 is used; the repository holds only this project's image |
+
+A skip is a decision, like an accepted risk: it stays until the reason stops being true (for example, if the bucket ever holds anything sensitive).
+
+CI runs `terraform fmt -check`, `init -backend=false` and `validate` (workflow `terraform.yml`) with the official Terraform image pinned by digest. It has no AWS credentials and does not run `plan`; that needs OIDC (see [Next steps](#next-steps)). The plan output contains the AWS account ID, so it is not published.
+
 ## AWS (manual proof of concept)
 
-The application was deployed once, by hand, on ECS Fargate. The full description, with evidence and lessons, is in [`aws-manual-deployment.md`](./aws-manual-deployment.md). The security-relevant parts:
+The application was deployed once, by hand, on ECS Fargate. The full description, with evidence and lessons, is in [`aws_manual_deployment.md`](./aws_manual_deployment.md). The bucket, the ECR repository and the roles of this test were later deleted, after checking that the SHA-256 of the model matched, and recreated from Terraform (see above). The security-relevant parts:
 
 | Control | What it does | How it was checked |
 | --- | --- | --- |
@@ -66,17 +96,30 @@ Local access to AWS uses an IAM user signed in with `aws login`. Always check th
 | HIGH findings in Debian packages of the base image with no fixed version available | Nothing can be fixed in this repository until Debian publishes a fix. CI hides them with `--ignore-unfixed`; the local command in the README does not use it, so they stay visible. It has **not** been assessed whether each one is reachable from this application | Scan again every time the base image is rebuilt and when the base image tag moves to a newer version |
 | Manual AWS test: default VPC, public IP on the task, HTTP only, access from a single home IP address | It was a short test, destroyed the same evening. Nothing like it should stay running | Replaced by Terraform with its own VPC, a load balancer and TLS (see [Next steps](#next-steps)) |
 | Logs without a customer-managed KMS key | The logs hold request lines and client IP addresses, kept for 1 week, and nothing else sensitive was noticed. A customer-managed key adds cost and a key policy to maintain | Revisit if the logs start to hold anything more sensitive |
-| The execution role uses the AWS managed policy `AmazonECSTaskExecutionRolePolicy` | It is the standard policy for that role and has no access to the model or to user data | Review its permissions when the role is written in Terraform |
+| The execution role uses the AWS managed policy `AmazonECSTaskExecutionRolePolicy` | It is the standard policy for that role and has no access to the model or to user data | The role is now written in Terraform with this managed policy attached by ARN; review its permissions when the ECS service is written as code |
+| Five Checkov checks skipped on the Terraform code | Each has a written reason next to the resource; see [Infrastructure as code](#infrastructure-as-code-terraform) | Revisit if the bucket ever holds anything sensitive, or if a second region or a log bucket is added |
 
 An accepted risk is a decision, not a fix: it stays on this list until the findings disappear or are assessed one by one.
 
-**What an accepted risk does not cover.** A finding that has a fixed version available is not covered by the first row. This has happened twice: Trivy failed in CI on a HIGH finding in `zlib1g`, and later (2026-11-30) on another one in `libzstd1`, in both cases for packages for which Debian had already published a fixed version that the base image tag had not yet picked up. The fix was a targeted `apt-get install --only-upgrade zlib1g libzstd1` step in the `Dockerfile`, which changes only the named packages and is easy to review. A blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The extra packages in that line become redundant once the base image ships the fixed versions; the list should be reviewed, and shortened, when the base image tag moves.
+**What an accepted risk does not cover.** A finding that has a fixed version available is not covered by the first row. This has happened three times: Trivy failed in CI on a HIGH finding in `zlib1g`, then (2026-11-30) in `libzstd1`, and most recently (2026-12-04) in OpenSSL (`libssl3t64`, `openssl`, `openssl-provider-legacy`). Each time Debian had already published a fixed version that the base image tag had not yet picked up. The two OpenSSL vulnerabilities had first been counted among the findings with no fix, and later got one. That is why a status such as `fix_deferred` (the one `perl-base` has today) is not permanent. The fix was a targeted `apt-get install --only-upgrade zlib1g libzstd1 libssl3t64 openssl openssl-provider-legacy` step in the `Dockerfile`, which changes only the named packages and is easy to review. A blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The extra packages in that line become redundant once the base image ships the fixed versions; the list should be reviewed, and shortened, when the base image tag moves.
+
+## Build context leak
+
+**What happened.** After the Terraform code was added in `infra/`, a local build of the image sent 828.89 MB of build context instead of the usual 66 KB or so, and the image contained `/app/infra/terraform.tfstate`, its backup and the AWS provider binary. `.dockerignore` is an exclusion list and `infra/` was not on it, so `COPY . .` copied it. `.gitignore` does not help here: Docker copies what is on disk, not what Git tracks.
+
+**How it was found.** Not by a gate: nothing failed because of it. Two details in the local output looked wrong: the size of the build context in the build log, and a `gobinary` row in the Trivy report for `app/infra/.terraform/providers/.../terraform-provider-aws_v6.74.0_x5.exe`. A `find` inside the image confirmed the state files. It is the "read what was scanned" principle again.
+
+**Impact.** Only images built on that machine were affected. CI builds from a clean checkout, where the state file does not exist (it is gitignored and was never committed), and the ECR repository is still empty, so no image with that content was pushed. A state file can hold sensitive values and identifiers such as the AWS account ID, so it must never end up in an image that is shared.
+
+**Fix.** `infra`, `**/.terraform`, `**/*.tfstate`, `**/*.tfstate.*`, `**/*.tfplan` and `**/tfplan` were added to `.dockerignore`. Then the exported image file and the images were deleted, the builder cache was pruned, the image was rebuilt with `--no-cache` and the same `find` came back empty.
+
+**What is still open.** An exclusion list has to be updated every time a new folder appears, and it failed the first time that happened. An allowlist (ignore everything, then re-include only `app/`, `src/` and `pyproject.toml`) fails safe. It is listed under [Known gaps](#known-gaps).
 
 ## Known gaps
 
 Not done yet, in no particular order:
 
-- **No scheduled scan.** Scans run on push and on pull request. The vulnerability database is updated daily, so a new CVE affecting an unchanged image is not detected until the next change. The zlib1g and libzstd1 cases above were found this way.
+- **No scheduled scan.** Scans run on push and on pull request. The vulnerability database is updated daily, so a new CVE affecting an unchanged image is not detected until the next change. The `zlib1g`, `libzstd1` and OpenSSL cases above were found this way.
 - **`main` is not protected.** Pull requests are a habit, not a rule: it is possible to push directly to `main` (and it has happened with documentation commits).
 - **Dependencies are declared with `>=`.** Two builds on different days may install different versions. Pinning the versions or using a lock file is missing.
 - **The base image is referenced by tag** (`python:3.14-slim`), not by digest. The tag keeps receiving rebuilds with security patches, which is useful, but builds are not reproducible.
@@ -85,7 +128,12 @@ Not done yet, in no particular order:
 - **The application code is not analysed** (neither static nor dynamic analysis).
 - **The API has no authentication and no rate limiting**, and the upload size limit has not been verified. `app/main.py` has to be reviewed before claiming anything about this.
 - **The container is built and scanned in CI but never started there.** That it starts and becomes `healthy` was checked by hand with `docker run` and `docker ps`.
-- **The AWS controls are not scanned or enforced by any tool.** They will be once they are written as Terraform and checked with Checkov.
+- **`.dockerignore` is an exclusion list.** A new folder is copied into the image until someone remembers to add it (see [Build context leak](#build-context-leak)). An allowlist would fail safe. No CI step checks what ends up in the image.
+- **Only part of the AWS setup is code.** The bucket, the ECR repository and the IAM roles are Terraform and checked by Checkov. The network, the ECS service and the log group of the manual test are not written as code yet, so no tool checks them.
+- **Terraform state is a local file.** One copy on one machine, no locking and no history. Remote state in S3 with locking is planned. The state is backed up by hand outside the repository.
+- **No `terraform plan` in CI.** It needs AWS credentials in the pipeline, which should come through OIDC and not from stored keys.
+- **The extra trust-policy conditions on the execution role are untested with ECS.** `aws:SourceAccount` and `aws:SourceArn` were added to it like on the task role. No task has run with this role yet; if a task cannot start or pull its image, they are the first thing to check.
+- **The scanners are not on their latest versions.** The last Trivy run announced 0.77.0 (the pinned one is 0.76.1), and Checkov is pinned at 3.4.0. Upgrading means reading the release notes first.
 - **IAM is not restricted to the region in use.** A condition on `aws:RequestedRegion` would limit mistakes and misuse to one region.
 - **Local sign-in is an IAM user with `aws login`.** IAM Identity Center would be stricter and is a candidate.
 - **No monitoring or alarms yet.** Planned for the CloudWatch stage.
@@ -95,7 +143,8 @@ Not done yet, in no particular order:
 
 - **Trivy** reports *known* vulnerabilities in installed packages. It does not find unknown ones, and a clean scan is a statement about its database on that day.
 - **Checkov** applies the rules it ships with. For example, no rule about pinning actions by hash appeared in its output, so no tool verifies that control here.
-- **Neither checks regulatory compliance**, GDPR included.
+- **`terraform validate`** checks syntax and internal consistency, not whether the plan does what you meant; `plan` has to be read.
+- **Neither Trivy nor Checkov checks regulatory compliance**, GDPR included.
 
 ## Privacy (GDPR): partly answered, not yet written up
 
@@ -121,10 +170,10 @@ Planned, in order of priority:
 
 1. Protect `main` (require pull requests and green checks).
 2. Add a scheduled run of the security workflow.
-3. Pin the dependency versions and decide how to pin the base image.
+3. Pin the dependency versions, decide how to pin the base image and move `.dockerignore` to an allowlist.
 4. Add a smoke test to CI that starts the container and waits for it to be `healthy`.
-5. Write the AWS setup as Terraform, with its own VPC instead of the default one, the security group declared explicitly and a load balancer with TLS, and run Checkov on it (the same tool, a new target).
-6. GitHub Actions authenticating to AWS through OIDC instead of long-lived keys, pushing images tagged with the commit hash.
+5. Finish the Terraform: variables and outputs, remote state in S3 with locking, its own VPC instead of the default one with the security group declared explicitly, a log group with retention and the ECS Fargate service (a load balancer with TLS is optional). Run Checkov on all of it, and add failing pull requests for `fmt` and for the Checkov step on `infra/`.
+6. GitHub Actions authenticating to AWS through OIDC instead of long-lived keys, pushing images tagged with the commit hash, with `plan` on pull requests.
 7. CloudWatch monitoring and alarms; restrict IAM to the region in use.
 8. Write up the privacy section above.
 
