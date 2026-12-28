@@ -13,6 +13,7 @@ The current figures (findings, passed checks, scan dates) are in the [README](..
 | Container hardening | Unprivileged user, no `pip` or `setuptools` in the final image, model kept out of the image, `HEALTHCHECK`, `.dockerignore` to keep the build context small (see [Build context leak](#build-context-leak)), targeted upgrade of the base-image packages that have a fix | `Dockerfile`, `.dockerignore` | The unprivileged user and the `HEALTHCHECK` are checked by Checkov; the rest is a design decision and shows up in the Trivy results |
 | Workflow hardening | Token limited to `contents: read`; actions pinned by commit hash | `tests.yml`, `security.yml` | Permissions are checked by Checkov (`CKV2_GHA_1`); pinning by hash is done by hand |
 | Model integrity | The model file is checked against a SHA-256 hash before it is loaded, and loaded with `weights_only=True` | `app/model_store.py`, `app/main.py` | The application itself (unit tests in `tests/test_model_store.py`); the server refuses to start on a mismatch |
+| Branch protection | Nothing reaches `main` without a pull request and the four required CI checks passing; no force pushes, no branch deletion | GitHub ruleset `protect-main` on the default branch, with an empty bypass list | GitHub itself: a direct push is rejected, also for the repository owner (see [Negative tests](#negative-tests-of-the-gates)) |
 | AWS base layer as code | Private encrypted versioned S3 bucket, ECR repository and the task and execution IAM roles, written in Terraform; formatting and validity checked | `infra/`; `terraform.yml` (`fmt -check`, `init -backend=false`, `validate`) and the Checkov step on `infra/` | Terraform tooling and Checkov. Applied once from a local machine and checked with a second `plan` ("No changes") and by reading the resources back, see [Infrastructure as code](#infrastructure-as-code-terraform) |
 | AWS access control (manual proof of concept) | Private bucket, least-privilege IAM roles, one allowed IP address | The AWS account, see [AWS](#aws-manual-proof-of-concept) | AWS IAM and security groups; checked by hand in the console. The network part is not covered by any scanner yet |
 
@@ -33,8 +34,9 @@ The two security jobs and the Terraform check (`terraform.yml`) run on every pul
 | --- | --- | --- |
 | Trivy | [PR #9](https://github.com/nataliagalanalv/flower-classifier/pull/9) (closed, never merged) pinned the vulnerable Pillow 12.3.0 | `security` failed with exit code 1 and the Pillow findings; `tests` passed |
 | Checkov | [PR #13](https://github.com/nataliagalanalv/flower-classifier/pull/13) (closed, never merged) removed the `HEALTHCHECK` | The Dockerfile step failed with `CKV_DOCKER_2`; `tests` and `trivy-image` passed |
+| Branch protection | An empty commit pushed straight to `main` with `git push origin main` (2026-12-28, with the owner's account) | Rejected with `GH013`: "Changes must be made through a pull request" and "4 of 4 required status checks are expected" |
 
-The screenshots are in `docs/images/`. Two of these tests did not work the first time, and both taught something:
+The screenshots are in `docs/images/`; for the protection of `main` they are [`main-protected-push-rejected.png`](images/main-protected-push-rejected.png) and [`main-protected-ruleset.png`](images/main-protected-ruleset.png). Two of these tests did not work the first time, and both taught something:
 
 - **The first Trivy test was not valid.** It used `pillow>=12.3.0`, which still resolves to Pillow 13.0.0, so nothing vulnerable was installed and the check stayed green. A negative test has to really create the condition it claims to test, so it was changed to `pillow==12.3.0`.
 - **The first Checkov job only scanned half of its targets.** It passed `--file` and `--directory` in one command, and the log had a `github_actions scan results` block but no `dockerfile scan results` block. The Dockerfile was never checked, so removing the `HEALTHCHECK` stayed green. It was fixed in [PR #14](https://github.com/nataliagalanalv/flower-classifier/pull/14) with one step per target. The cause of the single command behaving that way is not known; the log is the only evidence.
@@ -120,7 +122,8 @@ An accepted risk is a decision, not a fix: it stays on this list until the findi
 Not done yet, in no particular order:
 
 - **No scheduled scan.** Scans run on push and on pull request. The vulnerability database is updated daily, so a new CVE affecting an unchanged image is not detected until the next change. The `zlib1g`, `libzstd1` and OpenSSL cases above were found this way.
-- **`main` is not protected.** Pull requests are a habit, not a rule: it is possible to push directly to `main` (and it has happened with documentation commits).
+- **No second reviewer.** The ruleset requires a pull request but 0 approvals, because the repository has a single maintainer; nobody else reviews a change before it is merged. The required checks are the only gate, and the bypass list is empty, so the rule also applies to the owner. If a collaborator joins, require at least one approval.
+- **New checks are not required automatically.** `main` is protected since 2026-12-28 (pull request and four required checks, see [Negative tests](#negative-tests-of-the-gates)). Before that, a direct push to `main` was possible and had happened with documentation commits. A check added later (for example secret scanning) only blocks merging once it is added to the ruleset by hand.
 - **Dependencies are declared with `>=`.** Two builds on different days may install different versions. Pinning the versions or using a lock file is missing.
 - **The base image is referenced by tag** (`python:3.14-slim`), not by digest. The tag keeps receiving rebuilds with security patches, which is useful, but builds are not reproducible.
 - **`runs-on: ubuntu-latest` is not pinned**, so the runner image changes over time. Some actions are on old versions (the checkout step shows a Node 20 deprecation warning); upgrading them requires reading each version's release notes first.
@@ -168,13 +171,12 @@ The write-up is planned for the last weeks of the project.
 
 Planned, in order of priority:
 
-1. Protect `main` (require pull requests and green checks).
-2. Add a scheduled run of the security workflow.
-3. Pin the dependency versions, decide how to pin the base image and move `.dockerignore` to an allowlist.
-4. Add a smoke test to CI that starts the container and waits for it to be `healthy`.
-5. Finish the Terraform: variables and outputs, remote state in S3 with locking, its own VPC instead of the default one with the security group declared explicitly, a log group with retention and the ECS Fargate service (a load balancer with TLS is optional). Run Checkov on all of it, and add failing pull requests for `fmt` and for the Checkov step on `infra/`.
-6. GitHub Actions authenticating to AWS through OIDC instead of long-lived keys, pushing images tagged with the commit hash, with `plan` on pull requests.
-7. CloudWatch monitoring and alarms; restrict IAM to the region in use.
-8. Write up the privacy section above.
+1. Add a scheduled run of the security workflow.
+2. Pin the dependency versions, decide how to pin the base image and move `.dockerignore` to an allowlist.
+3. Add a smoke test to CI that starts the container and waits for it to be `healthy`.
+4. Finish the Terraform: variables and outputs, remote state in S3 with locking, its own VPC instead of the default one with the security group declared explicitly, a log group with retention and the ECS Fargate service (a load balancer with TLS is optional). Run Checkov on all of it, and add failing pull requests for `fmt` and for the Checkov step on `infra/`.
+5. GitHub Actions authenticating to AWS through OIDC instead of long-lived keys, pushing images tagged with the commit hash, with `plan` on pull requests.
+6. CloudWatch monitoring and alarms; restrict IAM to the region in use.
+7. Write up the privacy section above.
 
 All AWS items are plans; each one has to be checked against the current AWS documentation when it is implemented.
