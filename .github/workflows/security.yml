@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Every Monday at 05:17 UTC. The vulnerability database changes daily, so a new
+    # CVE can break an image that has not changed. An odd minute avoids the busy
+    # start of the hour, when scheduled runs are often delayed.
+    - cron: "17 5 * * 1"
+  # Lets you start the workflow by hand from the Actions tab (no inputs)
+  workflow_dispatch:
 
 # Least privilege: this workflow only needs to read the repository
 permissions:
