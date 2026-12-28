@@ -60,11 +60,11 @@ Checkov result on `infra/`: 52 passed, 0 failed, 5 skipped. The first run report
 
 | Check | What the rule asks for | Why it is skipped |
 | --- | --- | --- |
-| `CKV_AWS_145` | Bucket encrypted with a customer-managed KMS key | SSE-S3 is used; a customer-managed key adds cost and a key policy for one model file with no personal data |
-| `CKV_AWS_18` | Access logging on the bucket | It needs a second bucket for the logs; low value for one object read by one role |
-| `CKV_AWS_144` | Cross-region replication | One region on purpose; the model can be retrained and is published in a GitHub Release |
+| `CKV_AWS_145` | Bucket encrypted with a customer-managed KMS key | SSE-S3 (AES-256) is enough for now; a customer-managed KMS key adds cost and key-policy maintenance |
+| `CKV_AWS_18` | Access logging on the bucket | One non-personal artifact read once at startup; a log bucket adds cost. To be revisited with monitoring |
+| `CKV_AWS_144` | Cross-region replication | A local backup of the model exists; replication adds a second bucket and cost |
 | `CKV2_AWS_62` | Event notifications on the bucket | Nothing consumes the events |
-| `CKV_AWS_136` | ECR repository encrypted with a customer-managed KMS key | AES256 is used; the repository holds only this project's image |
+| `CKV_AWS_136` | ECR repository encrypted with a customer-managed KMS key | AES-256 is enough for now; a customer-managed KMS key adds cost and key-policy maintenance |
 
 A skip is a decision, like an accepted risk: it stays until the reason stops being true (for example, if the bucket ever holds anything sensitive).
 
@@ -97,11 +97,11 @@ Local access to AWS uses an IAM user signed in with `aws login`. Always check th
 | Manual AWS test: default VPC, public IP on the task, HTTP only, access from a single home IP address | It was a short test, destroyed the same evening. Nothing like it should stay running | Replaced by Terraform with its own VPC, a load balancer and TLS (see [Next steps](#next-steps)) |
 | Logs without a customer-managed KMS key | The logs hold request lines and client IP addresses, kept for 1 week, and nothing else sensitive was noticed. A customer-managed key adds cost and a key policy to maintain | Revisit if the logs start to hold anything more sensitive |
 | The execution role uses the AWS managed policy `AmazonECSTaskExecutionRolePolicy` | It is the standard policy for that role and has no access to the model or to user data | The role is now written in Terraform with this managed policy attached by ARN; review its permissions when the ECS service is written as code |
-| Five Checkov checks skipped on the Terraform code | Each has a written reason next to the resource; see [Infrastructure as code](#infrastructure-as-code-terraform) | Revisit if the bucket ever holds anything sensitive, or if a second region or a log bucket is added |
+| Five Checkov checks skipped on the Terraform code | Each has a written reason next to the resource; see [Infrastructure as code](#infrastructure-as-code-terraform) | Revisit if the bucket ever holds anything sensitive, when monitoring is added, or if a second region or a log bucket is added |
 
 An accepted risk is a decision, not a fix: it stays on this list until the findings disappear or are assessed one by one.
 
-**What an accepted risk does not cover.** A finding that has a fixed version available is not covered by the first row. This has happened three times: Trivy failed in CI on a HIGH finding in `zlib1g`, then (2026-11-30) in `libzstd1`, and most recently (2026-12-04) in OpenSSL (`libssl3t64`, `openssl`, `openssl-provider-legacy`). Each time Debian had already published a fixed version that the base image tag had not yet picked up. The two OpenSSL vulnerabilities had first been counted among the findings with no fix, and later got one. That is why a status such as `fix_deferred` (the one `perl-base` has today) is not permanent. The fix was a targeted `apt-get install --only-upgrade zlib1g libzstd1 libssl3t64 openssl openssl-provider-legacy` step in the `Dockerfile`, which changes only the named packages and is easy to review. A blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The extra packages in that line become redundant once the base image ships the fixed versions; the list should be reviewed, and shortened, when the base image tag moves.
+**What an accepted risk does not cover.** A finding that has a fixed version available is not covered by the first row. This has happened three times: Trivy failed in CI on a HIGH finding in `zlib1g` (2026-11-12), then (2026-11-30) in `libzstd1`, and most recently (2026-12-04) in OpenSSL (`libssl3t64`, `openssl`, `openssl-provider-legacy`). Each time Debian had already published a fixed version that the base image tag had not yet picked up. The two OpenSSL vulnerabilities had first been counted among the findings with no fix, and later got one. That is why a status such as `fix_deferred` (the one `perl-base` has today) is not permanent. The fix was a targeted `apt-get install --only-upgrade zlib1g libzstd1 libssl3t64 openssl openssl-provider-legacy` step in the `Dockerfile`, which changes only the named packages and is easy to review. A blanket `apt-get upgrade` would change an unpredictable set of packages on every build. The extra packages in that line become redundant once the base image ships the fixed versions; the list should be reviewed, and shortened, when the base image tag moves.
 
 ## Build context leak
 
